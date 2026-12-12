@@ -1,0 +1,531 @@
+// =============================================================================
+// FLYBOX SN — Schéma Prisma (Prisma ORM 7.x, PostgreSQL / Neon)
+// -----------------------------------------------------------------------------
+// Prisma 7 : les URL de connexion ne sont plus déclarées ici.
+// - DATABASE_URL : URL *poolée* Neon (hôte "-pooler") → utilisée par
+//   l'application via le driver adapter @prisma/adapter-pg (src/lib/db.ts).
+// - DIRECT_URL   : URL *directe* Neon → utilisée par la CLI (`prisma migrate`)
+//   via prisma.config.ts.
+// - Les montants sont en francs CFA (XOF), monnaie sans subdivision :
+//   ils sont stockés en entiers (Int), jamais en flottants.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// -----------------------------------------------------------------------------
+// Utilisateurs, rôles et sessions
+// -----------------------------------------------------------------------------
+
+enum UserRole {
+  ADMIN
+  STAFF
+}
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  /// Nom d'utilisateur unique (connexion par username OU e-mail).
+  username     String?   @unique
+  name         String
+  /// Hachage Argon2id (format PHC). Les anciens hachages bcrypt restent
+  /// acceptés et sont re-hachés automatiquement à la connexion suivante.
+  passwordHash String
+  role         UserRole  @default(ADMIN)
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  passwordChangedAt DateTime?
+  /// Authentification à deux facteurs (TOTP).
+  twoFactorEnabled   Boolean   @default(false)
+  /// Secret TOTP CHIFFRÉ (AES-256-GCM). Jamais renvoyé au frontend.
+  twoFactorSecret    String?
+  twoFactorActivatedAt DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  sessions       Session[]
+  auditLogs      AuditLog[]
+  recoveryCodes  RecoveryCode[]
+  resetTokens    PasswordResetToken[]
+}
+
+/// Codes de récupération 2FA à usage unique. Seul le hachage est stocké.
+model RecoveryCode {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeHash  String    @unique
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+/// Jetons de réinitialisation de mot de passe : aléatoires, temporaires,
+/// à usage unique, stockés uniquement sous forme hachée (SHA-256).
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  ipAddress String?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// Sessions serveur révocables. Seul le hachage SHA-256 du jeton est stocké.
+model Session {
+  id         String   @id @default(cuid())
+  tokenHash  String   @unique
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt  DateTime
+  userAgent  String?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+  lastUsedAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// Limitation des tentatives (connexion admin, commandes, envoi de preuves).
+/// Stockée en base pour fonctionner aussi en environnement serverless.
+model RateLimit {
+  key         String   @id
+  count       Int      @default(0)
+  windowStart DateTime @default(now())
+  blockedUntil DateTime?
+}
+
+// -----------------------------------------------------------------------------
+// Catalogue
+// -----------------------------------------------------------------------------
+
+model Category {
+  id          String     @id @default(cuid())
+  name        String
+  slug        String     @unique
+  description String?
+  imageUrl    String?
+  isActive    Boolean    @default(true)
+  sortOrder   Int        @default(0)
+  parentId    String?
+  parent      Category?  @relation("CategoryTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children    Category[] @relation("CategoryTree")
+  products    Product[]
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  @@index([parentId])
+  @@index([isActive, sortOrder])
+}
+
+enum ProductStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum Availability {
+  IN_STOCK
+  OUT_OF_STOCK
+  ON_ORDER
+}
+
+model Product {
+  id               String        @id @default(cuid())
+  name             String
+  slug             String        @unique
+  description      String        @default("")
+  shortDescription String?
+  categoryId       String
+  category         Category      @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  /// Prix normal en XOF (entier).
+  price            Int
+  /// Prix promotionnel en XOF (entier) — facultatif, strictement < price et > 0.
+  salePrice        Int?
+  /// Prix réellement appliqué (salePrice ?? price), maintenu par l'application
+  /// pour permettre les filtres et tris par prix côté base.
+  effectivePrice   Int
+  availability     Availability  @default(IN_STOCK)
+  /// Quantité en stock, utilisée seulement si la gestion des stocks est activée.
+  stock            Int?
+  status           ProductStatus @default(DRAFT)
+  publishedAt      DateTime?
+  metaTitle        String?
+  metaDescription  String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  images     ProductImage[]
+  videos     ProductVideo[]
+  faqs       ProductFaq[]
+  variants   ProductVariant[]
+  orderItems OrderItem[]
+  cartItems  CartItem[]
+
+  @@index([status, createdAt])
+  @@index([status, effectivePrice])
+  @@index([categoryId, status])
+  @@index([name])
+}
+
+model ProductImage {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  url       String
+  /// Identifiant chez le fournisseur de stockage (ex. public_id Cloudinary).
+  storageId String?
+  alt       String?
+  mimeType  String?
+  width     Int?
+  height    Int?
+  bytes     Int?
+  position  Int      @default(0)
+  isPrimary Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([productId, position])
+}
+
+enum VideoSource {
+  UPLOAD
+  YOUTUBE
+  VIMEO
+}
+
+model ProductVideo {
+  id           String      @id @default(cuid())
+  productId    String
+  product      Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  source       VideoSource
+  url          String
+  storageId    String?
+  posterUrl    String?
+  title        String?
+  mimeType     String?
+  bytes        Int?
+  durationSec  Int?
+  position     Int         @default(0)
+  createdAt    DateTime    @default(now())
+
+  @@index([productId, position])
+}
+
+/// FAQ propre à chaque produit (5 entrées maximum, contrôlé côté serveur).
+model ProductFaq {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  question  String
+  answer    String
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId, position])
+}
+
+model ProductVariant {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  /// Ex. « Noir », « 4G », « Pack 2 unités ».
+  name      String
+  sku       String?
+  /// Prix spécifique en XOF ; si vide, le prix du produit s'applique.
+  price     Int?
+  stock     Int?
+  isActive  Boolean  @default(true)
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orderItems OrderItem[]
+  cartItems  CartItem[]
+
+  @@index([productId, position])
+}
+
+// -----------------------------------------------------------------------------
+// Panier (persistance serveur facultative : le panier actif est conservé
+// dans le navigateur, mais ces modèles permettent un panier persistant futur)
+// -----------------------------------------------------------------------------
+
+model Cart {
+  id        String     @id @default(cuid())
+  token     String     @unique
+  items     CartItem[]
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+}
+
+model CartItem {
+  id        String          @id @default(cuid())
+  cartId    String
+  cart      Cart            @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId String?
+  variant   ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  quantity  Int
+  createdAt DateTime        @default(now())
+
+  @@index([cartId])
+}
+
+// -----------------------------------------------------------------------------
+// Livraison
+// -----------------------------------------------------------------------------
+
+enum DeliveryType {
+  DELIVERY
+  PICKUP
+}
+
+model DeliveryZone {
+  id          String       @id @default(cuid())
+  name        String
+  /// Région administrative du Sénégal (Dakar, Thiès, Saint-Louis, ...).
+  region      String?
+  type        DeliveryType @default(DELIVERY)
+  /// Frais en XOF. 0 = livraison gratuite.
+  fee         Int          @default(0)
+  /// Seuil de commande (XOF) à partir duquel la livraison devient gratuite.
+  freeFrom    Int?
+  /// Délai indicatif, saisi librement (ex. « 24 à 48 h »).
+  delay       String?
+  description String?
+  isActive    Boolean      @default(true)
+  sortOrder   Int          @default(0)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  orders Order[]
+
+  @@index([isActive, sortOrder])
+}
+
+// -----------------------------------------------------------------------------
+// Commandes et paiements
+// -----------------------------------------------------------------------------
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PREPARING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  TO_VERIFY
+  PAID
+  FAILED
+  REFUNDED
+}
+
+enum PaymentMethodCode {
+  CASH_ON_DELIVERY
+  WAVE
+  ORANGE_MONEY
+}
+
+model Order {
+  id              String            @id @default(cuid())
+  /// Numéro public unique, ex. FBX-261210-7K4Q2M.
+  number          String            @unique
+  /// Clé d'idempotence générée par le navigateur : empêche les doublons
+  /// en cas de double clic ou de nouvelle tentative réseau.
+  idempotencyKey  String            @unique
+  /// Jeton secret permettant au client de consulter sa commande.
+  accessToken     String            @unique
+  status          OrderStatus       @default(PENDING)
+  paymentStatus   PaymentStatus     @default(PENDING)
+  paymentMethod   PaymentMethodCode
+
+  customerName    String
+  customerPhone   String
+  // Adresse de livraison figée au moment de la commande.
+  addressLine     String
+  city            String
+  notes           String?
+
+  deliveryZoneId  String?
+  deliveryZone    DeliveryZone?     @relation(fields: [deliveryZoneId], references: [id], onDelete: SetNull)
+  deliveryLabel   String
+  deliveryType    DeliveryType      @default(DELIVERY)
+
+  subtotal        Int
+  deliveryFee     Int
+  total           Int
+  currency        String            @default("XOF")
+
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  items    OrderItem[]
+  payments Payment[]
+  history  OrderStatusHistory[]
+
+  @@index([status, createdAt])
+  @@index([paymentStatus, createdAt])
+  @@index([customerPhone])
+  @@index([createdAt])
+}
+
+/// Ligne de commande : nom et prix sont copiés pour préserver l'historique.
+model OrderItem {
+  id          String          @id @default(cuid())
+  orderId     String
+  order       Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId   String?
+  product     Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
+  variantId   String?
+  variant     ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  productName String
+  variantName String?
+  imageUrl    String?
+  unitPrice   Int
+  /// Prix normal au moment de la commande (pour afficher la remise appliquée).
+  regularPrice Int
+  quantity    Int
+  lineTotal   Int
+
+  @@index([orderId])
+  @@index([productId])
+}
+
+model Payment {
+  id            String            @id @default(cuid())
+  orderId       String
+  order         Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  method        PaymentMethodCode
+  status        PaymentStatus     @default(PENDING)
+  amount        Int
+  currency      String            @default("XOF")
+  /// Référence de transaction saisie par le client (Wave / Orange Money).
+  reference     String?
+  proofUrl      String?
+  proofStorageId String?
+  /// Identifiant de transaction côté fournisseur (intégration API future).
+  /// Unique pour empêcher un double traitement d'une même notification.
+  providerTxId  String?           @unique
+  providerData  Json?
+  verifiedAt    DateTime?
+  verifiedById  String?
+  adminNote     String?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  @@index([orderId])
+  @@index([status, createdAt])
+}
+
+model OrderStatusHistory {
+  id        String   @id @default(cuid())
+  orderId   String
+  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  /// "ORDER" ou "PAYMENT".
+  kind      String
+  fromValue String?
+  toValue   String
+  note      String?
+  actorId   String?
+  actorName String?
+  createdAt DateTime @default(now())
+
+  @@index([orderId, createdAt])
+}
+
+/// Configuration administrable de chaque mode de paiement.
+model PaymentMethodConfig {
+  code            PaymentMethodCode @id
+  label           String
+  isEnabled       Boolean           @default(false)
+  phoneNumber     String?
+  beneficiaryName String?
+  instructions    String?
+  /// Autoriser le client à saisir une référence et joindre une preuve.
+  allowProof      Boolean           @default(true)
+  sortOrder       Int               @default(0)
+  updatedAt       DateTime          @updatedAt
+}
+
+// -----------------------------------------------------------------------------
+// Boutique, réseaux sociaux, paramètres, journal
+// -----------------------------------------------------------------------------
+
+/// Paramètres de la boutique (ligne unique, id = "main").
+model ShopSettings {
+  id               String   @id @default("main")
+  shopName         String   @default("FLYBOX SN")
+  tagline          String?
+  description      String?
+  email            String?
+  phone            String?
+  whatsapp         String?
+  address          String?
+  openingHours     String?
+  /// Gestion des stocks activée (décrémente le stock à la commande).
+  manageStock      Boolean  @default(false)
+  /// Bandeau d'annonce facultatif en haut du site.
+  announcement     String?
+  seoTitle         String?
+  seoDescription   String?
+  cgvContent       String?
+  privacyContent   String?
+  updatedAt        DateTime @updatedAt
+}
+
+enum SocialPlatform {
+  TIKTOK
+  INSTAGRAM
+  FACEBOOK
+  YOUTUBE
+  X
+  LINKEDIN
+  OTHER
+}
+
+model SocialLink {
+  id        String         @id @default(cuid())
+  platform  SocialPlatform
+  label     String?
+  url       String
+  isEnabled Boolean        @default(true)
+  sortOrder Int            @default(0)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  @@index([isEnabled, sortOrder])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action     String
+  entityType String
+  entityId   String?
+  details    Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
